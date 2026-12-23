@@ -1,151 +1,134 @@
+// CrashForm v0.1 - plugin AML pengintai untuk GTA SA Android
+// Mencatat benturan mobil (titik, arah, kekuatan) dan isi mentah struktur geometri
+// ke log, untuk merancang deformasi vertex. Belum mengubah apa pun pada mobil.
+// STATUS: BELUM DIUJI.
+
 #include <mod/amlmod.h>
 #include <mod/logger.h>
+#include <mod/config.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
 #include <stdint.h>
-#include <time.h>
-#include <math.h>
-#include "physics.h"
+#include <sys/mman.h>
 
-MYMOD(com.user.joltbump, JoltBump, 0.1, User)
-NEEDGAME(com.rockstargames.gtasa)
+MYMODCFG(net.user.crashform, CrashForm, 0.1, Kamu)
 
-static void* (*FindPlayerPed)(int);
-static void* (*FindPlayerVehicle)(int, bool);
-static void* (*GetPed)(int);
-static void (*UpdateRW)(void*);
-static void (*UpdateRwFrame)(void*);
+#define LOG_FILE  "/sdcard/Android_unprotected/data/com.rockstargames.gtasa/configs/crashform_log.txt"
+#define OFF_ENTITY_CLUMP   0x18   // CEntity::m_pRwObject
+#define OFF_ENTITY_MATRIX  0x14   // CPlaceable::m_matrix (pointer)
+#define OFF_MATRIX_POS     0x30
+#define OFF_ATOMIC_GEOM    0x18   // RpAtomic::geometry (dugaan) - VERIFIKASI
+#define MAX_IMPACT_LOG     14
+#define MAX_DUMP_IMPACTS   2
+#define MAX_ATOMIC_DUMP    4
 
-struct Pool { uint8_t* objects; uint8_t* flags; int size; };
-static Pool** ppPedPool;
+typedef void* (*AtomicCB_t)(void*, void*);
+typedef void* (*ForAllAtomics_t)(void*, AtomicCB_t, void*);
 
-struct Matrix { V3 right; float p0; V3 fwd; float p1; V3 up; float p2; V3 pos; float p3; };
-static Matrix* GetMatrix(void* ent) { return *(Matrix**)((uintptr_t)ent + 0x14); } // offset 32-bit
+static void* hGTASA = nullptr;
+static ForAllAtomics_t ForAllAtomics = nullptr;
+static int impactLog = 0, dumpImpacts = 0, atomicIdx = 0;
 
-static void* victim = nullptr;
-static int victimRef;
-static Matrix original;
-static float elapsed, cooldown;
-static V3 lastPlayer;
-static double lastTime;
-
-static double Now()
+static void Log(const char* fmt, ...)
 {
-    timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec * 1e-9;
+    FILE* f = fopen(LOG_FILE, "a");
+    if (!f) return;
+    va_list ap; va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
 }
 
-static V3 Rotate(const Quat4& q, V3 v)
+static bool Readable(uintptr_t p)
 {
-    V3 t = { 2 * (q.y * v.z - q.z * v.y), 2 * (q.z * v.x - q.x * v.z), 2 * (q.x * v.y - q.y * v.x) };
-    return { v.x + q.w * t.x + (q.y * t.z - q.z * t.y),
-             v.y + q.w * t.y + (q.z * t.x - q.x * t.z),
-             v.z + q.w * t.z + (q.x * t.y - q.y * t.x) };
+    unsigned char v;
+    return mincore((void*)(p & ~(uintptr_t)4095), 4096, &v) == 0;
 }
 
-static void Apply(void* ped) { UpdateRW(ped); UpdateRwFrame(ped); }
-
-static void Update()
+static bool RangeReadable(uintptr_t p, int len)
 {
-    double now = Now();
-    float dt = (float)(now - lastTime);
-    lastTime = now;
+    return p && Readable(p) && Readable(p + len - 1);
+}
 
-    void* player = FindPlayerPed(-1);
-    if (!player || !GetMatrix(player) || dt <= 0 || dt > 0.25f)
+static void DumpWords(const char* tag, uintptr_t p, int from, int to)
+{
+    if (!RangeReadable(p, to)) { Log("%s: tidak terbaca (%08x)", tag, (unsigned)p); return; }
+    char buf[600];
+    int n = 0;
+    for (int o = from; o < to && n < (int)sizeof(buf) - 12; o += 4)
+        n += snprintf(buf + n, sizeof(buf) - n, "%08x ", *(uint32_t*)(p + o));
+    Log("%s @%08x [0x%x..0x%x]: %s", tag, (unsigned)p, from, to, buf);
+}
+
+static void* AtomicCB(void* atomic, void* data)
+{
+    (void)data;
+    if (atomicIdx < MAX_ATOMIC_DUMP)
     {
-        // Loading / pause lama: batalkan simulasi
-        if (victim) { PhysStop(); victim = nullptr; }
-        if (player && GetMatrix(player)) lastPlayer = GetMatrix(player)->pos;
-        return;
-    }
-    if (dt > 1.0f / 20.0f) dt = 1.0f / 20.0f;
-
-    V3 p = GetMatrix(player)->pos;
-    V3 vel = { (p.x - lastPlayer.x) / dt, (p.y - lastPlayer.y) / dt, 0 };
-    lastPlayer = p;
-
-    if (victim)
-    {
-        if (GetPed(victimRef) != victim || !GetMatrix(victim)) { PhysStop(); victim = nullptr; return; }
-
-        PhysStep(p, dt);
-        V3 pos; Quat4 q; PhysGet(pos, q);
-        Matrix* m = GetMatrix(victim);
-        elapsed += dt;
-        if (elapsed < 3.0f)
+        atomicIdx++;
+        DumpWords("atomic", (uintptr_t)atomic, 0, 0x40);
+        if (RangeReadable((uintptr_t)atomic, 0x20))
         {
-            m->right = Rotate(q, original.right);
-            m->fwd = Rotate(q, original.fwd);
-            m->up = Rotate(q, original.up);
-            m->pos = pos;
+            uintptr_t geo = *(uintptr_t*)((uintptr_t)atomic + OFF_ATOMIC_GEOM);
+            DumpWords("geometry", geo, 0, 0x70);
         }
-        else // berdiri lagi di posisi akhir
+    }
+    return atomic;
+}
+
+// CAutomobile::VehicleDamage(float, unsigned short, CEntity*, CVector*, CVector*, eWeaponType)
+DECL_HOOKv(VehicleDamageHook, void* self, float intensity, unsigned short comp,
+           void* damager, float* coors, float* dir, int weapon)
+{
+    if (impactLog < MAX_IMPACT_LOG)
+    {
+        impactLog++;
+        float c[3] = {0,0,0}, d[3] = {0,0,0}, p[3] = {0,0,0};
+        if (coors && RangeReadable((uintptr_t)coors, 12)) { c[0]=coors[0]; c[1]=coors[1]; c[2]=coors[2]; }
+        if (dir   && RangeReadable((uintptr_t)dir,   12)) { d[0]=dir[0];   d[1]=dir[1];   d[2]=dir[2]; }
+        uintptr_t m = *(uintptr_t*)((uintptr_t)self + OFF_ENTITY_MATRIX);
+        if (m && RangeReadable(m + OFF_MATRIX_POS, 12))
+        { p[0] = *(float*)(m+OFF_MATRIX_POS); p[1] = *(float*)(m+OFF_MATRIX_POS+4); p[2] = *(float*)(m+OFF_MATRIX_POS+8); }
+
+        Log("Benturan #%d: mobil=%08x intensitas=%.2f komponen=%u senjata=%d damager=%08x",
+            impactLog, (unsigned)(uintptr_t)self, intensity, (unsigned)comp, weapon, (unsigned)(uintptr_t)damager);
+        Log("   titik=(%.2f %.2f %.2f) arah=(%.2f %.2f %.2f) posisi mobil=(%.2f %.2f %.2f)",
+            c[0], c[1], c[2], d[0], d[1], d[2], p[0], p[1], p[2]);
+
+        if (dumpImpacts < MAX_DUMP_IMPACTS && ForAllAtomics)
         {
-            m->right = original.right;
-            m->fwd = original.fwd;
-            m->up = original.up;
-            m->pos = { pos.x, pos.y, original.pos.z };
-            PhysStop();
-            cooldown = 1.0f;
+            dumpImpacts++;
+            void* clump = *(void**)((uintptr_t)self + OFF_ENTITY_CLUMP);
+            Log("   clump=%08x, membaca atomic:", (unsigned)(uintptr_t)clump);
+            if (clump && RangeReadable((uintptr_t)clump, 0x20))
+            {
+                atomicIdx = 0;
+                ForAllAtomics(clump, AtomicCB, nullptr);
+            }
         }
-        Apply(victim);
-        if (elapsed >= 3.0f) victim = nullptr;
-        return;
     }
-
-    if (cooldown > 0) { cooldown -= dt; return; }
-    float speed = sqrtf(vel.x * vel.x + vel.y * vel.y);
-    if (speed < 1.0f || speed > 15.0f || FindPlayerVehicle(-1, false)) return;
-
-    Pool* pool = *ppPedPool;
-    if (!pool) return;
-    for (int i = 0; i < pool->size; ++i)
-    {
-        if (pool->flags[i] & 0x80) continue; // slot kosong
-        int ref = (i << 8) | pool->flags[i];
-        void* ped = GetPed(ref);
-        if (!ped || ped == player || !GetMatrix(ped)) continue;
-
-        V3 n = GetMatrix(ped)->pos;
-        float dx = n.x - p.x, dy = n.y - p.y;
-        if (dx * dx + dy * dy > 0.75f * 0.75f || fabsf(n.z - p.z) > 1.0f) continue;
-        if (dx * vel.x + dy * vel.y <= 0) continue; // harus bergerak ke arah NPC
-
-        victim = ped;
-        victimRef = ref;
-        original = *GetMatrix(ped);
-        elapsed = 0;
-        PhysStart(n, p, vel);
-        logger->Info("Senggol! speed %.1f", speed);
-        break;
-    }
+    VehicleDamageHook(self, intensity, comp, damager, coors, dir, weapon);
 }
 
-DECL_HOOKv(GameProcess)
+extern "C" void OnModLoad()
 {
-    GameProcess();
-    Update();
-}
+    logger->SetTag("CrashForm");
 
-ON_MOD_LOAD()
-{
-    logger->SetTag("JoltBump");
-    void* game = aml->GetLibHandle("libGTASA.so");
-    if (!game) { logger->Error("libGTASA.so tidak ditemukan"); return; }
+    hGTASA = aml->GetLibHandle("libGTASA.so");
+    if (!hGTASA) { logger->Error("libGTASA.so tidak ditemukan"); return; }
 
-    SETSYM_TO(FindPlayerPed, game, "_Z13FindPlayerPedi");
-    SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    SETSYM_TO(GetPed, game, "_ZN6CPools6GetPedEi");
-    SETSYM_TO(UpdateRW, game, "_ZN7CEntity8UpdateRWEv");
-    SETSYM_TO(UpdateRwFrame, game, "_ZN7CEntity13UpdateRwFrameEv");
-    SETSYM_TO(ppPedPool, game, "_ZN6CPools11ms_pPedPoolE");
+    uintptr_t aVD  = aml->GetSym(hGTASA,
+        "_ZN11CAutomobile13VehicleDamageEftP7CEntityP7CVectorS3_11eWeaponType");
+    uintptr_t aFA  = aml->GetSym(hGTASA,
+        "_Z20RpClumpForAllAtomicsP7RpClumpPFP8RpAtomicS2_PvES3_");
 
-    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRW || !UpdateRwFrame || !ppPedPool)
-    {
-        logger->Error("Ada simbol yang tidak ditemukan, mod dimatikan");
-        return;
-    }
+    Log("CrashForm v0.1 aktif (VehicleDamage=%u ForAllAtomics=%u)", (unsigned)aVD, (unsigned)aFA);
+    if (!aVD) { Log("VehicleDamage tidak ketemu: tidak ada yang dicatat"); return; }
+    if (!aFA) Log("RpClumpForAllAtomics tidak ketemu: struktur geometri tidak akan dibaca");
 
-    PhysInit();
-    HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
-    logger->Info("JoltBump siap");
+    ForAllAtomics = (ForAllAtomics_t)aFA;
+    HOOK(VehicleDamageHook, aVD);
 }
