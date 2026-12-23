@@ -7,7 +7,7 @@
 #include <stdarg.h>
 #include "physics.h"
 
-MYMOD(com.user.joltbump, JoltBump, 0.2, User)
+MYMOD(com.user.joltbump, JoltBump, 0.3, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define LOG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.log"
@@ -23,7 +23,7 @@ static float debugTimer;
 static void* (*FindPlayerPed)(int);
 static void* (*FindPlayerVehicle)(int, bool);
 static void* (*GetPed)(int);
-static void (*UpdateRW)(void*);
+static void (*UpdateRwMatrix)(const void*, void*); // CMatrix -> RwMatrix
 static void (*UpdateRwFrame)(void*);
 
 struct Pool { uint8_t* objects; uint8_t* flags; int size; };
@@ -53,7 +53,15 @@ static V3 Rotate(const Quat4& q, V3 v)
              v.z + q.w * t.z + (q.x * t.y - q.y * t.x) };
 }
 
-static void Apply(void* ped) { UpdateRW(ped); UpdateRwFrame(ped); }
+static void Apply(void* ped)
+{
+    uintptr_t clump = *(uintptr_t*)((uintptr_t)ped + 0x18);      // CEntity::m_pRwObject
+    if (!clump) return;
+    uintptr_t frame = *(uintptr_t*)(clump + 4);                  // RwObject::parent
+    if (!frame) return;
+    UpdateRwMatrix(GetMatrix(ped), (void*)(frame + 0x10));       // RwFrame::modelling
+    UpdateRwFrame(ped);
+}
 
 static void Update()
 {
@@ -153,20 +161,20 @@ ON_MOD_LOAD()
 {
     logger->SetTag("JoltBump");
     remove(LOG_PATH);
-    Log("JoltBump 0.2 dimuat");
+    Log("JoltBump 0.3 dimuat");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) { logger->Error("libGTASA.so tidak ditemukan"); return; }
 
     SETSYM_TO(FindPlayerPed, game, "_Z13FindPlayerPedi");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
     SETSYM_TO(GetPed, game, "_ZN6CPools6GetPedEi");
-    SETSYM_TO(UpdateRW, game, "_ZN7CEntity8UpdateRWEv");
+    SETSYM_TO(UpdateRwMatrix, game, "_ZNK7CMatrix14UpdateRwMatrixEP11RwMatrixTag");
     SETSYM_TO(UpdateRwFrame, game, "_ZN7CEntity13UpdateRwFrameEv");
     SETSYM_TO(ppPedPool, game, "_ZN6CPools11ms_pPedPoolE");
 
-    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRW || !UpdateRwFrame || !ppPedPool)
+    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRwMatrix || !UpdateRwFrame || !ppPedPool)
     {
-        Log("Simbol hilang: %d %d %d %d %d %d", !FindPlayerPed, !FindPlayerVehicle, !GetPed, !UpdateRW, !UpdateRwFrame, !ppPedPool);
+        Log("Simbol hilang: %d %d %d %d %d %d", !FindPlayerPed, !FindPlayerVehicle, !GetPed, !UpdateRwMatrix, !UpdateRwFrame, !ppPedPool);
         return;
     }
 
