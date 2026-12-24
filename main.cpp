@@ -7,7 +7,7 @@
 #include <stdarg.h>
 #include "physics.h"
 
-MYMOD(com.user.joltbump, JoltBump, 0.3, User)
+MYMOD(com.user.joltbump, JoltBump, 0.4, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define LOG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.log"
@@ -24,18 +24,22 @@ static void* (*FindPlayerPed)(int);
 static void* (*FindPlayerVehicle)(int, bool);
 static void* (*GetPed)(int);
 static void (*UpdateRwMatrix)(const void*, void*); // CMatrix -> RwMatrix
+static void* (*GetHierarchy)(void*);      // cara 1: dari clump
+static void* (*FrameHierarchy)(void*);    // cadangan: telusuri frame
+struct HNode { int id, index, flags; void* frame; };
+struct Hierarchy { int flags, numNodes; Matrix* matrices; void* unaligned; HNode* nodes; };
 static void (*UpdateRwFrame)(void*);
 
 struct Pool { uint8_t* objects; uint8_t* flags; int size; };
 static Pool** ppPedPool;
 
-struct Matrix { V3 right; float p0; V3 fwd; float p1; V3 up; float p2; V3 pos; float p3; };
 static Matrix* GetMatrix(void* ent) { return *(Matrix**)((uintptr_t)ent + 0x14); } // offset 32-bit
 
 static void* victim = nullptr;
 static int victimRef;
 static Matrix original;
 static float elapsed, cooldown;
+static int posed;
 static V3 lastPlayer;
 static double lastTime;
 
@@ -43,14 +47,6 @@ static double Now()
 {
     timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec * 1e-9;
-}
-
-static V3 Rotate(const Quat4& q, V3 v)
-{
-    V3 t = { 2 * (q.y * v.z - q.z * v.y), 2 * (q.z * v.x - q.x * v.z), 2 * (q.x * v.y - q.y * v.x) };
-    return { v.x + q.w * t.x + (q.y * t.z - q.z * t.y),
-             v.y + q.w * t.y + (q.z * t.x - q.x * t.z),
-             v.z + q.w * t.z + (q.x * t.y - q.y * t.x) };
 }
 
 static void Apply(void* ped)
@@ -61,6 +57,32 @@ static void Apply(void* ped)
     if (!frame) return;
     UpdateRwMatrix(GetMatrix(ped), (void*)(frame + 0x10));       // RwFrame::modelling
     UpdateRwFrame(ped);
+}
+
+static void* SearchFrame(uintptr_t frame, int depth)
+{
+    for (; frame && depth < 8; frame = *(uintptr_t*)(frame + 0x9C)) // RwFrame::next
+    {
+        void* h = FrameHierarchy((void*)frame);
+        if (!h) h = SearchFrame(*(uintptr_t*)(frame + 0x98), depth + 1); // RwFrame::child
+        if (h) return h;
+    }
+    return nullptr;
+}
+
+static Hierarchy* HierarchyOf(void* ped)
+{
+    void* clump = *(void**)((uintptr_t)ped + 0x18);
+    if (!clump) return nullptr;
+    Hierarchy* h = nullptr;
+    if (GetHierarchy) h = (Hierarchy*)GetHierarchy(clump);
+    else
+    {
+        uintptr_t frame = *(uintptr_t*)((uintptr_t)clump + 4);
+        if (frame) h = (Hierarchy*)SearchFrame(frame, 0);
+    }
+    if (!h || !h->matrices || !h->nodes || h->numNodes < 20 || h->numNodes > 64) return nullptr;
+    return h;
 }
 
 static void Update()
@@ -88,27 +110,18 @@ static void Update()
         if (GetPed(victimRef) != victim || !GetMatrix(victim)) { PhysStop(); victim = nullptr; return; }
 
         PhysStep(p, dt);
-        V3 pos; Quat4 q; PhysGet(pos, q);
         Matrix* m = GetMatrix(victim);
+        V3 root = PhysRoot();
+        m->pos = { root.x, root.y, original.pos.z }; // AI tidak bisa jalan pergi
         elapsed += dt;
-        if (elapsed < 3.0f)
+        Apply(victim);
+        if (elapsed >= 4.0f) // berdiri lagi
         {
-            m->right = Rotate(q, original.right);
-            m->fwd = Rotate(q, original.fwd);
-            m->up = Rotate(q, original.up);
-            m->pos = pos;
-        }
-        else // berdiri lagi di posisi akhir
-        {
-            m->right = original.right;
-            m->fwd = original.fwd;
-            m->up = original.up;
-            m->pos = { pos.x, pos.y, original.pos.z };
+            Log("selesai, pose ditulis %d kali", posed);
             PhysStop();
+            victim = nullptr;
             cooldown = 1.0f;
         }
-        Apply(victim);
-        if (elapsed >= 3.0f) victim = nullptr;
         return;
     }
 
@@ -140,15 +153,36 @@ static void Update()
         if (speed < 0.6f || dist > 1.2f || fabsf(n.z - p.z) > 1.0f) continue;
         if (dx * vel.x + dy * vel.y <= 0) continue; // harus bergerak ke arah NPC
 
+        Hierarchy* h = HierarchyOf(ped);
+        if (!h) { Log("NPC tanpa data tulang"); continue; }
+        int ids[64];
+        for (int b = 0; b < h->numNodes; ++b) ids[b] = h->nodes[b].id;
+        if (!PhysStart(h->matrices, ids, h->numNodes, n.z - 1.0f, p, vel))
+        {
+            Log("ragdoll gagal dibuat, tulang=%d", h->numNodes);
+            continue;
+        }
+
         victim = ped;
         victimRef = ref;
+        posed = 0;
         original = *GetMatrix(ped);
         elapsed = 0;
-        PhysStart(n, p, vel);
         Log("SENGGOL speed=%.2f jarak=%.2f", speed, dist);
         break;
     }
     if (debug) Log("ped=%d terdekat=%.2f", count, nearest);
+}
+
+// Dipanggil setelah animasi: timpa matriks tulang dengan hasil fisika
+DECL_HOOKv(UpdateRpHAnim, void* entity)
+{
+    UpdateRpHAnim(entity);
+    if (!victim || entity != victim) return;
+    Hierarchy* h = HierarchyOf(entity);
+    if (!h) return;
+    for (int i = 0; i < h->numNodes; ++i) PhysBone(i, h->matrices[i]);
+    ++posed;
 }
 
 DECL_HOOKv(GameProcess)
@@ -161,7 +195,7 @@ ON_MOD_LOAD()
 {
     logger->SetTag("JoltBump");
     remove(LOG_PATH);
-    Log("JoltBump 0.3 dimuat");
+    Log("JoltBump 0.4 dimuat");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) { logger->Error("libGTASA.so tidak ditemukan"); return; }
 
@@ -170,15 +204,20 @@ ON_MOD_LOAD()
     SETSYM_TO(GetPed, game, "_ZN6CPools6GetPedEi");
     SETSYM_TO(UpdateRwMatrix, game, "_ZNK7CMatrix14UpdateRwMatrixEP11RwMatrixTag");
     SETSYM_TO(UpdateRwFrame, game, "_ZN7CEntity13UpdateRwFrameEv");
+    SETSYM_TO(GetHierarchy, game, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump");
+    SETSYM_TO(FrameHierarchy, game, "_Z24RpHAnimFrameGetHierarchyP7RwFrame");
     SETSYM_TO(ppPedPool, game, "_ZN6CPools11ms_pPedPoolE");
 
-    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRwMatrix || !UpdateRwFrame || !ppPedPool)
+    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRwMatrix || !UpdateRwFrame || !ppPedPool || (!GetHierarchy && !FrameHierarchy))
     {
         Log("Simbol hilang: %d %d %d %d %d %d", !FindPlayerPed, !FindPlayerVehicle, !GetPed, !UpdateRwMatrix, !UpdateRwFrame, !ppPedPool);
+        Log("Hierarchy hilang: %d %d", !GetHierarchy, !FrameHierarchy);
         return;
     }
 
+    Log("cara hierarchy: %s", GetHierarchy ? "clump" : "frame");
     PhysInit();
+    HOOKSYM(UpdateRpHAnim, game, "_ZN7CEntity13UpdateRpHAnimEv");
     HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
     Log("JoltBump siap");
 }
