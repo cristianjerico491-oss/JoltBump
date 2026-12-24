@@ -8,7 +8,7 @@
 #include <string.h>
 #include "physics.h"
 
-MYMOD(com.user.joltbump, JoltBump, 0.8, User)
+MYMOD(com.user.joltbump, JoltBump, 0.9, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define LOG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.log"
@@ -118,6 +118,9 @@ static void (*UpdateRwFrame)(void*);
 
 struct Pool { uint8_t* objects; uint8_t* flags; int size; };
 static Pool** ppPedPool;
+static Pool** ppVehiclePool;
+static void* (*GetVehicle)(int);
+static bool (*IsAlive)(const void*);
 
 static Matrix* GetMatrix(void* ent) { return *(Matrix**)((uintptr_t)ent + 0x14); } // offset 32-bit
 
@@ -294,6 +297,26 @@ static void StartGetUp(void* ped)
     Log("bangun: %s", faceDown ? "tengkurap" : "telentang");
 }
 
+static bool Dead(void* ped) { return IsAlive && !IsAlive(ped); }
+
+// NPC di dalam/di atas kendaraan (atau menempel dengannya) dibiarkan ke game
+static bool NearVehicle(void* ped)
+{
+    if (!ppVehiclePool || !*ppVehiclePool || !GetVehicle) return false;
+    V3 p = GetMatrix(ped)->pos;
+    Pool* pool = *ppVehiclePool;
+    for (int i = 0; i < pool->size; ++i)
+    {
+        if (pool->flags[i] & 0x80) continue;
+        void* v = GetVehicle((i << 8) | pool->flags[i]);
+        if (!v || !GetMatrix(v)) continue;
+        V3 q = GetMatrix(v)->pos;
+        float x = q.x - p.x, y = q.y - p.y;
+        if (x * x + y * y < 1.3f * 1.3f && fabsf(q.z - p.z) < 1.5f) return true;
+    }
+    return false;
+}
+
 static bool StartRagdoll(void* ped, int ref, V3 player, V3 vel)
 {
     Hierarchy* h = HierarchyOf(ped);
@@ -339,6 +362,12 @@ static int RefOf(void* ped)
 static void OnShot(void* ped, void* attacker, int piece)
 {
     if (!ped || !GetMatrix(ped) || ped == FindPlayerPed(-1) || ped == victim) return;
+    if (Dead(ped) || NearVehicle(ped))
+    {
+        // mati atau berkendara: lepaskan efek luka
+        for (Wound& s : wounds) if (s.ped == ped) s.ped = nullptr;
+        return;
+    }
     Wound* w = nullptr;
     for (Wound& s : wounds) if (s.ped == ped) w = &s;
     if (!w)
@@ -377,7 +406,7 @@ static void UpdateWounds(void* player, float dt)
         if (!w.ped) continue;
         w.t += dt;
         w.since += dt;
-        if (GetPed(w.ref) != w.ped || !GetMatrix(w.ped) || w.since > 8.0f) { w.ped = nullptr; continue; }
+        if (GetPed(w.ref) != w.ped || !GetMatrix(w.ped) || w.since > 8.0f || Dead(w.ped) || NearVehicle(w.ped)) { w.ped = nullptr; continue; }
         if (w.fall && !victim)
         {
             if (flinchPed == w.ped) flinchPed = nullptr;
@@ -526,8 +555,9 @@ static void Update()
 
         PhysStep(p, dt);
         elapsed += dt;
-        if (!rising && elapsed >= cfg.terbaring) StartGetUp(victim);
-        blend = !rising ? 0.0f : (elapsed - cfg.terbaring) / cfg.bangun;
+        bool dead = Dead(victim);
+        if (!dead && !rising && elapsed >= cfg.terbaring) StartGetUp(victim);
+        blend = (rising || (dead && elapsed >= cfg.terbaring)) ? (elapsed - cfg.terbaring) / cfg.bangun : 0.0f;
         if (blend > 1.0f) blend = 1.0f;
 
         Matrix* m = GetMatrix(victim);
@@ -541,7 +571,7 @@ static void Update()
             m->pos = getPos;
         }
         Apply(victim);
-        if (rising && elapsed >= cfg.terbaring + 1.8f) // animasi bangun selesai
+        if ((rising && elapsed >= cfg.terbaring + 1.8f) || (dead && blend >= 1.0f))
         {
             Log("selesai, pose ditulis %d kali", posed);
             PhysStop();
@@ -557,7 +587,7 @@ static void Update()
     if (flinchPed)
     {
         flinchT += dt;
-        if (flinchT >= FLINCH_TIME || GetPed(flinchRef) != flinchPed)
+        if (flinchT >= FLINCH_TIME || GetPed(flinchRef) != flinchPed || Dead(flinchPed))
         {
             flinchPed = nullptr;
             cooldown = 0.3f;
@@ -592,6 +622,7 @@ static void Update()
         if (cfg.aktif < 0.5f || speed < cfg.minSpeed || dist > cfg.jarak || fabsf(n.z - p.z) > 1.0f) continue;
         if (dx * vel.x + dy * vel.y <= 0) continue; // harus bergerak ke arah NPC
 
+        if (Dead(ped) || NearVehicle(ped)) continue;
         Hierarchy* h = HierarchyOf(ped);
         if (!h) { Log("NPC tanpa data tulang"); continue; }
         if (flinchPed && speed < cfg.jatuh) break; // reaksi masih berjalan
@@ -652,7 +683,7 @@ ON_MOD_LOAD()
 {
     logger->SetTag("JoltBump");
     remove(LOG_PATH);
-    Log("JoltBump 0.8 dimuat");
+    Log("JoltBump 0.9 dimuat");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) { logger->Error("libGTASA.so tidak ditemukan"); return; }
 
@@ -665,6 +696,10 @@ ON_MOD_LOAD()
     SETSYM_TO(FrameHierarchy, game, "_Z24RpHAnimFrameGetHierarchyP7RwFrame");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(BlendAnimation, game, "_ZN12CAnimManager14BlendAnimationEP7RpClump12AssocGroupId11AnimationIdf");
+    SETSYM_TO(IsAlive, game, "_ZNK4CPed7IsAliveEv");
+    SETSYM_TO(GetVehicle, game, "_ZN6CPools10GetVehicleEi");
+    SETSYM_TO(ppVehiclePool, game, "_ZN6CPools15ms_pVehiclePoolE");
+    Log("cek mati: %s, cek kendaraan: %s", IsAlive ? "ok" : "TIDAK ADA", GetVehicle && ppVehiclePool ? "ok" : "TIDAK ADA");
     SETSYM_TO(ppPedPool, game, "_ZN6CPools11ms_pPedPoolE");
 
     if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRwMatrix || !UpdateRwFrame || !ppPedPool || !LineOfSight || !BlendAnimation || (!GetHierarchy && !FrameHierarchy))
