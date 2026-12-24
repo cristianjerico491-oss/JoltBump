@@ -8,7 +8,7 @@
 #include <string.h>
 #include "physics.h"
 
-MYMOD(com.user.joltbump, JoltBump, 0.6, User)
+MYMOD(com.user.joltbump, JoltBump, 0.8, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define LOG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.log"
@@ -22,13 +22,13 @@ static void Log(const char* fmt, ...)
 static float debugTimer;
 
 #define CFG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.ini"
-struct Config { float aktif, jarak, minSpeed, dorong, kaku, sendi, terbaring, bangun, tembok, jatuh, reaksi; };
+struct Config { float aktif, jarak, minSpeed, dorong, kaku, sendi, terbaring, bangun, tembok, jatuh, reaksi, peluru, pegang; };
 static Config cfg;
 
 // Dibaca ulang tiap tabrakan, jadi bisa diubah tanpa restart game
 static void LoadConfig()
 {
-    cfg = { 1, 1.1f, 1.0f, 0.7f, 1.0f, 0.7f, 5.0f, 1.0f, 1, 7.0f, 1.0f };
+    cfg = { 1, 1.1f, 1.0f, 0.7f, 1.0f, 0.7f, 5.0f, 1.0f, 1, 7.0f, 1.0f, 3, 3.0f };
     struct { const char* key; float* v; float lo, hi; } keys[] = {
         { "aktif", &cfg.aktif, 0, 1 },
         { "jarak_senggol", &cfg.jarak, 0.6f, 2.0f },
@@ -41,6 +41,8 @@ static void LoadConfig()
         { "tembok", &cfg.tembok, 0, 1 },
         { "kecepatan_jatuh", &cfg.jatuh, 0, 20 },
         { "kekuatan_reaksi", &cfg.reaksi, 0, 2 },
+        { "peluru_sampai_jatuh", &cfg.peluru, 1, 20 },
+        { "lama_pegang_luka", &cfg.pegang, 0.5f, 10 },
     };
     FILE* f = fopen(CFG_PATH, "r");
     if (!f)
@@ -91,7 +93,7 @@ static void ScanWorld(V3 c) // c = posisi NPC
     for (int y = 0; y < GRID; ++y)
         for (int x = 0; x < GRID; ++x)
             world.z[y * GRID + x] = GroundZ(world.x0 + x * GRID_STEP, world.y0 + y * GRID_STEP,
-                                            c.z + 0.3f, c.z - 1.0f);
+                                            c.z + 1.0f, c.z - 1.0f);
     world.wallCount = 0;
     if (cfg.tembok < 0.5f) return;
     for (int i = 0; i < 16; ++i)
@@ -246,6 +248,254 @@ static void ApplyFlinch(Hierarchy* h)
     }
 }
 
+static void (*BlendAnimation)(void*, int, int, float);
+static bool rising;
+static V3 getPos, getFwd, getRight;
+
+// Putar NPC searah badannya, lalu mainkan animasi bangun bawaan game
+static void StartGetUp(void* ped)
+{
+    rising = true;
+    V3 root = PhysRoot();
+    getPos = { root.x, root.y, standZ };
+    getFwd = GetMatrix(ped)->fwd;
+    getRight = GetMatrix(ped)->right;
+
+    Hierarchy* h = HierarchyOf(ped);
+    void* clump = *(void**)((uintptr_t)ped + 0x18);
+    if (!h || !clump) return;
+    V3 pelvis = {}, head = {}, ls = {}, rs = {};
+    int found = 0;
+    for (int i = 0; i < h->numNodes; ++i)
+    {
+        Matrix b = h->matrices[i];
+        PhysBone(i, b, 0); // posisi tulang menurut ragdoll
+        switch (h->nodes[i].id)
+        {
+            case 2:  pelvis = b.pos; found |= 1; break;
+            case 6:  head = b.pos;   found |= 2; break;
+            case 32: ls = b.pos;     found |= 4; break;
+            case 22: rs = b.pos;     found |= 8; break;
+        }
+    }
+    if (found != 15) return;
+    float hx = head.x - pelvis.x, hy = head.y - pelvis.y;
+    float sx = rs.x - ls.x, sy = rs.y - ls.y;
+    float frontZ = hx * sy - hy * sx; // arah dada: negatif = tengkurap
+    bool faceDown = frontZ < 0;
+    float len = sqrtf(hx * hx + hy * hy);
+    if (len > 0.15f)
+    {
+        float s = (faceDown ? 1.0f : -1.0f) / len;
+        getFwd = { hx * s, hy * s, 0 };
+        getRight = { getFwd.y, -getFwd.x, 0 };
+    }
+    BlendAnimation(clump, 0, faceDown ? 115 : 112, 8.0f); // GET_UP_FRONT / GET_UP
+    Log("bangun: %s", faceDown ? "tengkurap" : "telentang");
+}
+
+static bool StartRagdoll(void* ped, int ref, V3 player, V3 vel)
+{
+    Hierarchy* h = HierarchyOf(ped);
+    if (!h) return false;
+    int ids[64];
+    for (int i = 0; i < h->numNodes; ++i) ids[i] = h->nodes[i].id;
+    V3 n = GetMatrix(ped)->pos;
+    ScanWorld(n);
+    Tune tune = { cfg.kaku, cfg.sendi, cfg.dorong };
+    if (!PhysStart(h->matrices, ids, h->numNodes, world, player, vel, tune))
+    {
+        Log("ragdoll gagal dibuat, tulang=%d", h->numNodes);
+        return false;
+    }
+    victim = ped;
+    victimRef = ref;
+    posed = 0;
+    blend = 0;
+    standZ = n.z;
+    original = *GetMatrix(ped);
+    elapsed = 0;
+    rising = false;
+    return true;
+}
+
+// ---------- Tembakan: pegang luka, lalu jatuh ----------
+struct Wound { void* ped; int ref, hits, piece; float t, since; bool fall; V3 dir; };
+static Wound wounds[8];
+
+static int RefOf(void* ped)
+{
+    Pool* pool = *ppPedPool;
+    if (!pool) return -1;
+    for (int i = 0; i < pool->size; ++i)
+    {
+        if (pool->flags[i] & 0x80) continue;
+        int ref = (i << 8) | pool->flags[i];
+        if (GetPed(ref) == ped) return ref;
+    }
+    return -1;
+}
+
+static void OnShot(void* ped, void* attacker, int piece)
+{
+    if (!ped || !GetMatrix(ped) || ped == FindPlayerPed(-1) || ped == victim) return;
+    Wound* w = nullptr;
+    for (Wound& s : wounds) if (s.ped == ped) w = &s;
+    if (!w)
+    {
+        int ref = RefOf(ped);
+        if (ref < 0) return;
+        for (Wound& s : wounds) if (!s.ped) { w = &s; break; }
+        if (!w) w = &wounds[0];
+        *w = { ped, ref, 0, piece, 0, 0, false, {} };
+        LoadConfig();
+    }
+    if (w->hits > 0 && w->since < 0.05f) return; // peluru yang sama / shotgun
+    if (piece != w->piece) w->t = 0;
+    else if (w->t > 0.2f) w->t = 0.2f;           // tangan tetap di luka
+    w->piece = piece;
+    w->since = 0;
+    ++w->hits;
+
+    V3 n = GetMatrix(ped)->pos;
+    V3 d = { 0, 0, 0 };
+    if (attacker && GetMatrix(attacker))
+    {
+        V3 a = GetMatrix(attacker)->pos;
+        float x = n.x - a.x, y = n.y - a.y, len = sqrtf(x * x + y * y) + 0.001f;
+        d = { x / len * 3.0f, y / len * 3.0f, 0 };
+    }
+    w->dir = d;
+    if (w->hits >= (int)cfg.peluru) w->fall = true;
+    Log("TEMBAK bagian=%d ke-%d", piece, w->hits);
+}
+
+static void UpdateWounds(void* player, float dt)
+{
+    for (Wound& w : wounds)
+    {
+        if (!w.ped) continue;
+        w.t += dt;
+        w.since += dt;
+        if (GetPed(w.ref) != w.ped || !GetMatrix(w.ped) || w.since > 8.0f) { w.ped = nullptr; continue; }
+        if (w.fall && !victim)
+        {
+            if (flinchPed == w.ped) flinchPed = nullptr;
+            if (StartRagdoll(w.ped, w.ref, GetMatrix(player)->pos, w.dir)) Log("JATUH setelah %d peluru", w.hits);
+            w.ped = nullptr;
+        }
+    }
+}
+
+static V3 Sub(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static V3 Add(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static V3 Mul(V3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+static float Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 Cross(V3 a, V3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+static V3 Norm(V3 a) { float l = sqrtf(Dot(a, a)); return l > 1e-5f ? Mul(a, 1 / l) : V3{ 0, 0, 1 }; }
+
+static int Find(Hierarchy* h, int id)
+{
+    for (int i = 0; i < h->numNodes; ++i) if (h->nodes[i].id == id) return i;
+    return -1;
+}
+
+// Putar tulang first..last supaya arah (from) menjadi arah (to), sebesar bobot w
+static void Swing(Hierarchy* h, int first, int last, V3 pivot, V3 from, V3 to, float w)
+{
+    V3 a = Norm(from), b = Norm(to), axis = Cross(a, b);
+    float s = sqrtf(Dot(axis, axis));
+    if (s < 1e-4f) return;
+    float angle = atan2f(s, Dot(a, b)) * w;
+    axis = Mul(axis, 1 / s);
+    for (int i = 0; i < h->numNodes; ++i)
+        if (h->nodes[i].id >= first && h->nodes[i].id <= last)
+            RotateBone(h->matrices[i], pivot, axis, angle);
+}
+
+// IK dua tulang: tangan diarahkan ke titik target
+static void Reach(Hierarchy* h, bool left, V3 target, V3 fwd, V3 out, float w)
+{
+    int upper = left ? 32 : 22, last = left ? 36 : 26;
+    int is = Find(h, upper), ie = Find(h, upper + 1), ih = Find(h, upper + 3);
+    if (is < 0 || ie < 0 || ih < 0) return;
+    V3 S = h->matrices[is].pos, E = h->matrices[ie].pos, H = h->matrices[ih].pos;
+    float l1 = sqrtf(Dot(Sub(E, S), Sub(E, S))), l2 = sqrtf(Dot(Sub(H, E), Sub(H, E)));
+    V3 to = Sub(target, S);
+    float d = sqrtf(Dot(to, to));
+    float lo = fabsf(l1 - l2) + 0.02f, hi = l1 + l2 - 0.01f;
+    d = d < lo ? lo : d > hi ? hi : d;
+    V3 dir = Norm(to);
+    float x = (l1 * l1 - l2 * l2 + d * d) / (2 * d);
+    float y = sqrtf(fmaxf(l1 * l1 - x * x, 0));
+    V3 pole = { out.x + fwd.x * 0.3f, out.y + fwd.y * 0.3f, -0.6f }; // siku keluar-bawah
+    pole = Norm(Sub(pole, Mul(dir, Dot(pole, dir))));
+    V3 newE = Add(S, Add(Mul(dir, x), Mul(pole, y)));
+    V3 newH = Add(S, Mul(dir, d));
+
+    Swing(h, upper, last, S, Sub(E, S), Sub(newE, S), w);
+    E = h->matrices[ie].pos;
+    H = h->matrices[ih].pos;
+    Swing(h, upper + 1, last, E, Sub(H, E), Sub(newH, E), w);
+}
+
+static void ApplyWound(void* ped, Hierarchy* h, const Wound& w)
+{
+    float k = w.t / 0.18f;
+    if (k > 1) k = 1;
+    float end = (cfg.pegang - w.t) / 0.4f;
+    if (end < k) k = end;
+    if (k <= 0) return;
+
+    Matrix* m = GetMatrix(ped);
+    V3 fwd = Norm(m->fwd), right = Norm(m->right);
+    bool leftSide = w.piece == 5 || w.piece == 7;
+    bool leg = w.piece == 7 || w.piece == 8 || w.piece == 0;
+
+    int spine = Find(h, 3);
+    if (spine < 0) return;
+    // membungkuk menahan sakit (lebih dalam kalau kaki yang kena)
+    V3 pivot = h->matrices[spine].pos;
+    float bend = (leg ? 0.7f : (w.piece == 9 || w.piece == 2) ? 0.15f : 0.3f) * k;
+    V3 up = { 0, 0, 1 };
+    V3 axis = Norm(Cross(up, fwd));
+    for (int i = 0; i < h->numNodes; ++i)
+    {
+        int id = h->nodes[i].id;
+        if ((id >= 3 && id <= 8) || (id >= 21 && id <= 36) || id == 201 || id == 301 || id == 302)
+            RotateBone(h->matrices[i], pivot, axis, bend);
+    }
+
+    int a, b;
+    switch (w.piece)
+    {
+        case 9: case 2: a = 6;  b = 7;  break; // kepala
+        case 5:         a = 32; b = 33; break; // lengan kiri
+        case 6:         a = 22; b = 23; break; // lengan kanan
+        case 7:         a = 41; b = 42; break; // paha kiri
+        case 8: case 0: a = 51; b = 52; break; // paha kanan
+        case 4: case 1: a = 2;  b = 3;  break; // perut
+        default:        a = 3;  b = 4;  break; // dada
+    }
+    int ia = Find(h, a), ib = Find(h, b);
+    if (ia < 0 || ib < 0) return;
+    V3 target = Mul(Add(h->matrices[ia].pos, h->matrices[ib].pos), 0.5f);
+    float depth = leg ? 0.08f : 0.13f;
+    target = Add(target, Mul(fwd, depth));
+
+    bool head = w.piece == 9 || w.piece == 2;
+    bool body = w.piece == 3 || w.piece == 4 || w.piece == 1;
+    // lengan yang kena dipegang tangan seberang; kaki dipegang tangan sesisi
+    bool useLeft = leg ? leftSide : (w.piece == 6);
+    if (head || body)
+    {
+        Reach(h, true, Sub(target, Mul(right, 0.07f)), fwd, Mul(right, -1), k);
+        Reach(h, false, Add(target, Mul(right, 0.07f)), fwd, right, k);
+    }
+    else
+        Reach(h, useLeft, target, fwd, useLeft ? Mul(right, -1) : right, k);
+}
+
 static void Update()
 {
     double now = Now();
@@ -258,6 +508,7 @@ static void Update()
         // Loading / pause lama: batalkan simulasi
         if (victim) { PhysStop(); victim = nullptr; }
         flinchPed = nullptr;
+        for (Wound& w : wounds) w.ped = nullptr;
         if (player && GetMatrix(player)) lastPlayer = GetMatrix(player)->pos;
         return;
     }
@@ -269,20 +520,28 @@ static void Update()
 
     if (victim)
     {
+        for (Wound& w : wounds) if (w.ped) { w.t += dt; w.since += dt; if (GetPed(w.ref) != w.ped) w.ped = nullptr; }
+
         if (GetPed(victimRef) != victim || !GetMatrix(victim)) { PhysStop(); victim = nullptr; return; }
 
         PhysStep(p, dt);
         elapsed += dt;
-        blend = elapsed <= cfg.terbaring ? 0.0f : (elapsed - cfg.terbaring) / cfg.bangun;
+        if (!rising && elapsed >= cfg.terbaring) StartGetUp(victim);
+        blend = !rising ? 0.0f : (elapsed - cfg.terbaring) / cfg.bangun;
         if (blend > 1.0f) blend = 1.0f;
 
         Matrix* m = GetMatrix(victim);
         V3 root = PhysRoot();
         if (elapsed <= cfg.terbaring)
-            standZ = GroundZ(root.x, root.y, root.z + 0.5f, standZ - 1.0f) + 1.0f;
-        m->pos = { root.x, root.y, standZ }; // AI tidak bisa jalan pergi
+            standZ = PhysGround(root.x, root.y) + 1.0f;
+        if (!rising) m->pos = { root.x, root.y, standZ }; // AI tidak bisa jalan pergi
+        else
+        {
+            m->right = getRight; m->fwd = getFwd; m->up = { 0, 0, 1 };
+            m->pos = getPos;
+        }
         Apply(victim);
-        if (blend >= 1.0f) // sudah berdiri
+        if (rising && elapsed >= cfg.terbaring + 1.8f) // animasi bangun selesai
         {
             Log("selesai, pose ditulis %d kali", posed);
             PhysStop();
@@ -291,6 +550,9 @@ static void Update()
         }
         return;
     }
+
+    UpdateWounds(player, dt);
+    if (victim) return;
 
     if (flinchPed)
     {
@@ -340,23 +602,7 @@ static void Update()
             break;
         }
         flinchPed = nullptr;
-        int ids[64];
-        for (int b = 0; b < h->numNodes; ++b) ids[b] = h->nodes[b].id;
-        ScanWorld(n);
-        Tune tune = { cfg.kaku, cfg.sendi, cfg.dorong };
-        if (!PhysStart(h->matrices, ids, h->numNodes, world, p, vel, tune))
-        {
-            Log("ragdoll gagal dibuat, tulang=%d", h->numNodes);
-            continue;
-        }
-
-        victim = ped;
-        victimRef = ref;
-        posed = 0;
-        blend = 0;
-        standZ = n.z;
-        original = *GetMatrix(ped);
-        elapsed = 0;
+        if (!StartRagdoll(ped, ref, p, vel)) continue;
         Log("SENGGOL speed=%.2f jarak=%.2f", speed, dist);
         break;
     }
@@ -367,6 +613,13 @@ static void Update()
 DECL_HOOKv(UpdateRpHAnim, void* entity)
 {
     UpdateRpHAnim(entity);
+    for (const Wound& w : wounds)
+        if (w.ped == entity && entity != victim)
+        {
+            Hierarchy* wh = HierarchyOf(entity);
+            if (wh) ApplyWound(entity, wh, w);
+            return;
+        }
     if (flinchPed && entity == flinchPed)
     {
         Hierarchy* fh = HierarchyOf(entity);
@@ -380,6 +633,15 @@ DECL_HOOKv(UpdateRpHAnim, void* entity)
     ++posed;
 }
 
+// Dipanggil game saat peluru mengenai ped (sudah tahu bagian tubuhnya)
+DECL_HOOK(uint8_t, DamageEvent, void* victimPed, void* attacker, int weapon, int damage, int piece, int direction)
+{
+    uint8_t result = DamageEvent(victimPed, attacker, weapon, damage, piece, direction);
+    bool gun = (weapon >= 22 && weapon <= 34) || weapon == 38;
+    if (gun && cfg.aktif >= 0.5f) OnShot(victimPed, attacker, piece);
+    return result;
+}
+
 DECL_HOOKv(GameProcess)
 {
     GameProcess();
@@ -390,7 +652,7 @@ ON_MOD_LOAD()
 {
     logger->SetTag("JoltBump");
     remove(LOG_PATH);
-    Log("JoltBump 0.6 dimuat");
+    Log("JoltBump 0.8 dimuat");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) { logger->Error("libGTASA.so tidak ditemukan"); return; }
 
@@ -402,12 +664,13 @@ ON_MOD_LOAD()
     SETSYM_TO(GetHierarchy, game, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump");
     SETSYM_TO(FrameHierarchy, game, "_Z24RpHAnimFrameGetHierarchyP7RwFrame");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
+    SETSYM_TO(BlendAnimation, game, "_ZN12CAnimManager14BlendAnimationEP7RpClump12AssocGroupId11AnimationIdf");
     SETSYM_TO(ppPedPool, game, "_ZN6CPools11ms_pPedPoolE");
 
-    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRwMatrix || !UpdateRwFrame || !ppPedPool || !LineOfSight || (!GetHierarchy && !FrameHierarchy))
+    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRwMatrix || !UpdateRwFrame || !ppPedPool || !LineOfSight || !BlendAnimation || (!GetHierarchy && !FrameHierarchy))
     {
         Log("Simbol hilang: %d %d %d %d %d %d", !FindPlayerPed, !FindPlayerVehicle, !GetPed, !UpdateRwMatrix, !UpdateRwFrame, !ppPedPool);
-        Log("LineOfSight hilang: %d", !LineOfSight);
+        Log("LineOfSight hilang: %d, BlendAnimation hilang: %d", !LineOfSight, !BlendAnimation);
         Log("Hierarchy hilang: %d %d", !GetHierarchy, !FrameHierarchy);
         return;
     }
@@ -416,6 +679,8 @@ ON_MOD_LOAD()
     PhysInit();
     LoadConfig();
     HOOKSYM(UpdateRpHAnim, game, "_ZN7CEntity13UpdateRpHAnimEv");
+    HOOKSYM(DamageEvent, game, "_ZN7CWeapon19GenerateDamageEventEP4CPedP7CEntity11eWeaponTypei14ePedPieceTypesi");
+    Log("hook tembakan: %s", aml->GetSym(game, "_ZN7CWeapon19GenerateDamageEventEP4CPedP7CEntity11eWeaponTypei14ePedPieceTypesi") ? "ok" : "TIDAK ADA");
     HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
     Log("JoltBump siap");
 }

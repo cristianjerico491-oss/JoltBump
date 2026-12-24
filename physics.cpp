@@ -62,6 +62,35 @@ static Constraint* joints[PARTS];
 static constexpr int MAX_BONES = 64;
 static Mat44 boneRel[MAX_BONES];
 static int bonePart[MAX_BONES], boneCount;
+static World saved;
+
+float PhysGround(float x, float y)
+{
+    float fx = Clamp((x - saved.x0) / GRID_STEP, 0.0f, GRID - 1.001f);
+    float fy = Clamp((y - saved.y0) / GRID_STEP, 0.0f, GRID - 1.001f);
+    int ix = int(fx), iy = int(fy);
+    float tx = fx - ix, ty = fy - iy;
+    const float* z = &saved.z[iy * GRID + ix];
+    float a = z[0] + (z[1] - z[0]) * tx;
+    float b = z[GRID] + (z[GRID + 1] - z[GRID]) * tx;
+    return a + (b - a) * ty;
+}
+
+// Pengaman: bagian badan yang menembus tanah didorong kembali ke atas
+static void KeepAboveGround()
+{
+    BodyInterface& bi = physics->GetBodyInterface();
+    for (int p = 0; p < PARTS; ++p)
+    {
+        if (partBody[p].IsInvalid()) continue;
+        RVec3 c = bi.GetPosition(partBody[p]);
+        float low = PhysGround(float(c.GetX()), float(c.GetY())) + PART[p].radius * 0.8f;
+        if (c.GetZ() >= low) continue;
+        bi.SetPosition(partBody[p], RVec3(c.GetX(), c.GetY(), low), EActivation::Activate);
+        Vec3 v = bi.GetLinearVelocity(partBody[p]);
+        if (v.GetZ() < 0) bi.SetLinearVelocity(partBody[p], Vec3(v.GetX() * 0.8f, v.GetY() * 0.8f, 0));
+    }
+}
 
 void PhysInit()
 {
@@ -117,6 +146,7 @@ bool PhysStart(const Matrix* bones, const int* ids, int count, const World& worl
         if (!(len < 1.5f)) return false; // data tulang tidak masuk akal
     }
 
+    saved = world;
     // Tanah: mesh segitiga dari tinggi permukaan game
     TriangleList tris;
     auto pt = [&](int x, int y) {
@@ -214,6 +244,7 @@ void PhysStep(V3 player, float dt)
     physics->GetBodyInterface().MoveKinematic(playerBody,
         RVec3(player.x, player.y, player.z), Quat::sIdentity(), dt);
     physics->Update(dt, 2, tempAlloc, jobs);
+    KeepAboveGround();
 }
 
 void PhysBone(int i, Matrix& out, float blend)
