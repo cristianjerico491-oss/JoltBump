@@ -8,7 +8,7 @@
 #include <string.h>
 #include "physics.h"
 
-MYMOD(com.user.joltbump, JoltBump, 0.5, User)
+MYMOD(com.user.joltbump, JoltBump, 0.6, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define LOG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.log"
@@ -22,13 +22,13 @@ static void Log(const char* fmt, ...)
 static float debugTimer;
 
 #define CFG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.ini"
-struct Config { float aktif, jarak, minSpeed, dorong, kaku, sendi, terbaring, bangun, tembok; };
+struct Config { float aktif, jarak, minSpeed, dorong, kaku, sendi, terbaring, bangun, tembok, jatuh, reaksi; };
 static Config cfg;
 
 // Dibaca ulang tiap tabrakan, jadi bisa diubah tanpa restart game
 static void LoadConfig()
 {
-    cfg = { 1, 1.1f, 1.0f, 0.7f, 1.0f, 0.7f, 5.0f, 1.0f, 1 };
+    cfg = { 1, 1.1f, 1.0f, 0.7f, 1.0f, 0.7f, 5.0f, 1.0f, 1, 7.0f, 1.0f };
     struct { const char* key; float* v; float lo, hi; } keys[] = {
         { "aktif", &cfg.aktif, 0, 1 },
         { "jarak_senggol", &cfg.jarak, 0.6f, 2.0f },
@@ -39,6 +39,8 @@ static void LoadConfig()
         { "lama_terbaring", &cfg.terbaring, 1, 30 },
         { "waktu_bangun", &cfg.bangun, 0.1f, 5 },
         { "tembok", &cfg.tembok, 0, 1 },
+        { "kecepatan_jatuh", &cfg.jatuh, 0, 20 },
+        { "kekuatan_reaksi", &cfg.reaksi, 0, 2 },
     };
     FILE* f = fopen(CFG_PATH, "r");
     if (!f)
@@ -168,6 +170,82 @@ static Hierarchy* HierarchyOf(void* ped)
     return h;
 }
 
+// Reaksi senggol bahu: NPC tetap berdiri, hanya badan atas yang terdorong
+static constexpr float FLINCH_TIME = 0.9f;
+static void* flinchPed;
+static int flinchRef;
+static float flinchT, twist, lean;
+static V3 leanAxis;
+static bool hitLeft;
+
+static V3 Rotate(V3 v, V3 k, float a) // Rodrigues, k = sumbu satuan
+{
+    float c = cosf(a), s = sinf(a), d = (k.x * v.x + k.y * v.y + k.z * v.z) * (1 - c);
+    return { v.x * c + (k.y * v.z - k.z * v.y) * s + k.x * d,
+             v.y * c + (k.z * v.x - k.x * v.z) * s + k.y * d,
+             v.z * c + (k.x * v.y - k.y * v.x) * s + k.z * d };
+}
+
+static void RotateBone(Matrix& b, V3 pivot, V3 axis, float a)
+{
+    V3 r = Rotate({ b.pos.x - pivot.x, b.pos.y - pivot.y, b.pos.z - pivot.z }, axis, a);
+    b.pos = { pivot.x + r.x, pivot.y + r.y, pivot.z + r.z };
+    b.right = Rotate(b.right, axis, a);
+    b.fwd = Rotate(b.fwd, axis, a);
+    b.up = Rotate(b.up, axis, a);
+}
+
+static void StartFlinch(void* ped, int ref, V3 player, V3 vel, float speed)
+{
+    Matrix* m = GetMatrix(ped);
+    float rx = player.x - m->pos.x, ry = player.y - m->pos.y; // arah titik kena
+    hitLeft = rx * m->right.x + ry * m->right.y < 0;
+
+    float power = (0.5f + speed / 8.0f) * cfg.reaksi;
+    if (power > 1.6f) power = 1.6f;
+    // momen putar: sisi yang kena ikut terdorong searah gerak CJ
+    float torque = (rx * vel.y - ry * vel.x) / (speed + 0.001f);
+    float side = fabsf(torque) > 0.1f ? (torque > 0 ? 1.0f : -1.0f) : (hitLeft ? -1.0f : 1.0f);
+    twist = side * 0.65f * power;
+    lean = 0.30f * power;
+    leanAxis = { -vel.y / (speed + 0.001f), vel.x / (speed + 0.001f), 0 };
+
+    flinchPed = ped;
+    flinchRef = ref;
+    flinchT = 0;
+    Log("BAHU %s speed=%.2f", hitLeft ? "kiri" : "kanan", speed);
+}
+
+static void ApplyFlinch(Hierarchy* h)
+{
+    // naik cepat lalu kembali pelan sambil sedikit mengayun
+    float t = flinchT;
+    float k = 1.8f * sinf(t * 9.0f) * expf(-4.0f * t);
+    if (t > FLINCH_TIME - 0.2f) k *= (FLINCH_TIME - t) / 0.2f;
+
+    V3 spine = {}, shoulder = {};
+    bool hasSpine = false, hasShoulder = false;
+    for (int i = 0; i < h->numNodes; ++i)
+    {
+        if (h->nodes[i].id == 3) { spine = h->matrices[i].pos; hasSpine = true; }
+        if (h->nodes[i].id == (hitLeft ? 32 : 22)) { shoulder = h->matrices[i].pos; hasShoulder = true; }
+    }
+    if (!hasSpine || !hasShoulder) return;
+
+    for (int i = 0; i < h->numNodes; ++i)
+    {
+        int id = h->nodes[i].id;
+        Matrix& b = h->matrices[i];
+        bool arm = hitLeft ? (id >= 32 && id <= 36) : (id >= 22 && id <= 26);
+        bool upper = (id >= 3 && id <= 8) || (id >= 21 && id <= 36) ||
+                     id == 201 || id == 301 || id == 302;
+        if (!upper) continue;
+        if (arm) RotateBone(b, shoulder, leanAxis, -0.6f * fabsf(twist) * k); // lengan terayun
+        RotateBone(b, spine, { 0, 0, 1 }, twist * k);
+        RotateBone(b, spine, leanAxis, lean * k);
+    }
+}
+
 static void Update()
 {
     double now = Now();
@@ -179,6 +257,7 @@ static void Update()
     {
         // Loading / pause lama: batalkan simulasi
         if (victim) { PhysStop(); victim = nullptr; }
+        flinchPed = nullptr;
         if (player && GetMatrix(player)) lastPlayer = GetMatrix(player)->pos;
         return;
     }
@@ -213,6 +292,16 @@ static void Update()
         return;
     }
 
+    if (flinchPed)
+    {
+        flinchT += dt;
+        if (flinchT >= FLINCH_TIME || GetPed(flinchRef) != flinchPed)
+        {
+            flinchPed = nullptr;
+            cooldown = 0.3f;
+        }
+    }
+
     debugTimer += dt;
     bool debug = debugTimer >= 2.0f;
     if (debug) debugTimer = 0;
@@ -243,9 +332,16 @@ static void Update()
 
         Hierarchy* h = HierarchyOf(ped);
         if (!h) { Log("NPC tanpa data tulang"); continue; }
+        if (flinchPed && speed < cfg.jatuh) break; // reaksi masih berjalan
+        LoadConfig();
+        if (speed < cfg.jatuh) // senggolan: cukup reaksi bahu
+        {
+            if (!flinchPed) StartFlinch(ped, ref, p, vel, speed);
+            break;
+        }
+        flinchPed = nullptr;
         int ids[64];
         for (int b = 0; b < h->numNodes; ++b) ids[b] = h->nodes[b].id;
-        LoadConfig();
         ScanWorld(n);
         Tune tune = { cfg.kaku, cfg.sendi, cfg.dorong };
         if (!PhysStart(h->matrices, ids, h->numNodes, world, p, vel, tune))
@@ -271,6 +367,12 @@ static void Update()
 DECL_HOOKv(UpdateRpHAnim, void* entity)
 {
     UpdateRpHAnim(entity);
+    if (flinchPed && entity == flinchPed)
+    {
+        Hierarchy* fh = HierarchyOf(entity);
+        if (fh) ApplyFlinch(fh);
+        return;
+    }
     if (!victim || entity != victim) return;
     Hierarchy* h = HierarchyOf(entity);
     if (!h) return;
@@ -288,7 +390,7 @@ ON_MOD_LOAD()
 {
     logger->SetTag("JoltBump");
     remove(LOG_PATH);
-    Log("JoltBump 0.5 dimuat");
+    Log("JoltBump 0.6 dimuat");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) { logger->Error("libGTASA.so tidak ditemukan"); return; }
 
