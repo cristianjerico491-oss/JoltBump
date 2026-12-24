@@ -6,6 +6,7 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
@@ -56,7 +57,7 @@ static TempAllocatorImpl* tempAlloc;
 static JobSystemSingleThreaded* jobs;
 static PhysicsSystem* physics;
 static ShapeRefC capsule; // kapsul CJ
-static BodyID partBody[PARTS], playerBody, floorBody;
+static BodyID partBody[PARTS], playerBody, floorBody, wallBody[32];
 static Constraint* joints[PARTS];
 static constexpr int MAX_BONES = 64;
 static Mat44 boneRel[MAX_BONES];
@@ -82,7 +83,7 @@ void PhysInit()
     bpFilter = new ObjectVsBroadPhaseLayerFilterTable(*bpLayers, 2, *pairFilter, 3);
 
     physics = new PhysicsSystem();
-    physics->Init(64, 0, 64, 64, *bpLayers, *bpFilter, *pairFilter);
+    physics->Init(128, 0, 64, 64, *bpLayers, *bpFilter, *pairFilter);
     physics->SetGravity(Vec3(0, 0, -9.81f)); // GTA: sumbu Z ke atas
 
     // Kapsul Jolt tegak di sumbu Y, diputar supaya tegak di sumbu Z
@@ -97,7 +98,7 @@ static Mat44 ToJolt(const Matrix& m)
                  Vec4(m.up.x, m.up.y, m.up.z, 0), Vec4(m.pos.x, m.pos.y, m.pos.z, 1));
 }
 
-bool PhysStart(const Matrix* bones, const int* ids, int count, float floorZ, V3 player, V3 v)
+bool PhysStart(const Matrix* bones, const int* ids, int count, const World& world, V3 player, V3 v, const Tune& tune)
 {
     PhysStop();
     if (count > MAX_BONES) return false;
@@ -116,10 +117,35 @@ bool PhysStart(const Matrix* bones, const int* ids, int count, float floorZ, V3 
         if (!(len < 1.5f)) return false; // data tulang tidak masuk akal
     }
 
-    BodyCreationSettings floor(new BoxShape(Vec3(20, 20, 0.5f)),
-        RVec3(player.x, player.y, floorZ - 0.5f), Quat::sIdentity(), EMotionType::Static, STATIC);
-    floor.mFriction = 0.9f;
-    floorBody = bi.CreateAndAddBody(floor, EActivation::DontActivate);
+    // Tanah: mesh segitiga dari tinggi permukaan game
+    TriangleList tris;
+    auto pt = [&](int x, int y) {
+        return Float3(world.x0 + x * GRID_STEP, world.y0 + y * GRID_STEP, world.z[y * GRID + x]);
+    };
+    for (int y = 0; y < GRID - 1; ++y)
+        for (int x = 0; x < GRID - 1; ++x)
+        {
+            tris.push_back(Triangle(pt(x, y), pt(x + 1, y), pt(x + 1, y + 1)));
+            tris.push_back(Triangle(pt(x, y), pt(x + 1, y + 1), pt(x, y + 1)));
+        }
+    ShapeSettings::ShapeResult mesh = MeshShapeSettings(tris).Create();
+    if (mesh.HasError()) return false;
+    BodyCreationSettings ground(mesh.Get(), RVec3::sZero(), Quat::sIdentity(), EMotionType::Static, STATIC);
+    ground.mFriction = 0.9f;
+    floorBody = bi.CreateAndAddBody(ground, EActivation::DontActivate);
+
+    // Tembok: balok tipis-tebal di belakang titik yang kena sinar
+    for (int i = 0; i < world.wallCount && i < 32; ++i)
+    {
+        const Wall& w = world.walls[i];
+        Vec3 n(w.normal.x, w.normal.y, 0);
+        if (n.LengthSq() < 0.25f) continue;
+        n = n.Normalized();
+        Vec3 at = Vec3(w.pos.x, w.pos.y, w.pos.z) - 0.25f * n;
+        BodyCreationSettings wall(new BoxShape(Vec3(0.25f, 0.6f, 1.2f)), RVec3(at),
+            Quat::sFromTo(Vec3::sAxisX(), n), EMotionType::Static, STATIC);
+        wallBody[i] = bi.CreateAndAddBody(wall, EActivation::DontActivate);
+    }
 
     BodyCreationSettings pl(capsule, RVec3(player.x, player.y, player.z),
         Quat::sIdentity(), EMotionType::Kinematic, MOVING);
@@ -145,7 +171,7 @@ bool PhysStart(const Matrix* bones, const int* ids, int count, float floorZ, V3 
 
         // badan atas didorong lebih kuat supaya jatuhnya terjungkal
         float push = (p == CHEST || p == HEAD) ? 1.3f : (p >= LTHIGH ? 0.5f : 0.9f);
-        bi.SetLinearVelocity(partBody[p], vel * push);
+        bi.SetLinearVelocity(partBody[p], vel * push * tune.push);
 
         int par = PART[p].parent;
         if (par < 0) continue;
@@ -153,12 +179,24 @@ bool PhysStart(const Matrix* bones, const int* ids, int count, float floorZ, V3 
         j.mPosition1 = j.mPosition2 = RVec3(a[p]);
         j.mTwistAxis1 = j.mTwistAxis2 = dir;
         j.mPlaneAxis1 = j.mPlaneAxis2 = dir.GetNormalizedPerpendicular();
-        j.mNormalHalfConeAngle = j.mPlaneHalfConeAngle = DegreesToRadians(PART[p].cone);
+        j.mNormalHalfConeAngle = j.mPlaneHalfConeAngle = DegreesToRadians(Clamp(PART[p].cone * tune.joint, 2.0f, 110.0f));
         j.mTwistMinAngle = DegreesToRadians(-20.0f);
         j.mTwistMaxAngle = DegreesToRadians(20.0f);
         j.mMaxFrictionTorque = 2.0f;
+        // "otot": motor yang menahan pose awal
+        float torque = tune.stiffness * PART[p].mass * 6.0f;
+        j.mSwingMotorSettings = j.mTwistMotorSettings = MotorSettings(3.0f, 1.0f);
+        j.mSwingMotorSettings.SetTorqueLimit(torque);
+        j.mTwistMotorSettings.SetTorqueLimit(torque);
         joints[p] = bi.CreateConstraint(&j, partBody[par], partBody[p]);
         physics->AddConstraint(joints[p]);
+        if (torque > 0)
+        {
+            auto* st = static_cast<SwingTwistConstraint*>(joints[p]);
+            st->SetSwingMotorState(EMotorState::Position);
+            st->SetTwistMotorState(EMotorState::Position);
+            st->SetTargetOrientationCS(Quat::sIdentity());
+        }
     }
 
     boneCount = count;
@@ -178,10 +216,17 @@ void PhysStep(V3 player, float dt)
     physics->Update(dt, 2, tempAlloc, jobs);
 }
 
-void PhysBone(int i, Matrix& out)
+void PhysBone(int i, Matrix& out, float blend)
 {
     if (i >= boneCount) return;
     Mat44 m = physics->GetBodyInterface().GetWorldTransform(partBody[bonePart[i]]) * boneRel[i];
+    if (blend > 0)
+    {
+        Mat44 anim = ToJolt(out);
+        Quat q = m.GetQuaternion().Normalized().SLERP(anim.GetQuaternion().Normalized(), blend);
+        Vec3 pos = m.GetTranslation() * (1.0f - blend) + anim.GetTranslation() * blend;
+        m = Mat44::sRotationTranslation(q.Normalized(), pos);
+    }
     Vec3 r = m.GetAxisX(), f = m.GetAxisY(), u = m.GetAxisZ(), p = m.GetTranslation();
     out.right = { r.GetX(), r.GetY(), r.GetZ() };
     out.fwd   = { f.GetX(), f.GetY(), f.GetZ() };
@@ -209,5 +254,6 @@ void PhysStop()
     for (BodyID& id : partBody) kill(id);
     kill(playerBody);
     kill(floorBody);
+    for (BodyID& id : wallBody) kill(id);
     boneCount = 0;
 }

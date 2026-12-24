@@ -5,9 +5,10 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <string.h>
 #include "physics.h"
 
-MYMOD(com.user.joltbump, JoltBump, 0.4, User)
+MYMOD(com.user.joltbump, JoltBump, 0.5, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define LOG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.log"
@@ -19,6 +20,87 @@ static void Log(const char* fmt, ...)
     fputc('\n', f); fclose(f);
 }
 static float debugTimer;
+
+#define CFG_PATH "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/JoltBump.ini"
+struct Config { float aktif, jarak, minSpeed, dorong, kaku, sendi, terbaring, bangun, tembok; };
+static Config cfg;
+
+// Dibaca ulang tiap tabrakan, jadi bisa diubah tanpa restart game
+static void LoadConfig()
+{
+    cfg = { 1, 1.1f, 1.0f, 0.7f, 1.0f, 0.7f, 5.0f, 1.0f, 1 };
+    struct { const char* key; float* v; float lo, hi; } keys[] = {
+        { "aktif", &cfg.aktif, 0, 1 },
+        { "jarak_senggol", &cfg.jarak, 0.6f, 2.0f },
+        { "kecepatan_minimal", &cfg.minSpeed, 0.3f, 10 },
+        { "kekuatan_dorong", &cfg.dorong, 0, 3 },
+        { "kekakuan", &cfg.kaku, 0, 10 },
+        { "kelenturan_sendi", &cfg.sendi, 0.1f, 1.5f },
+        { "lama_terbaring", &cfg.terbaring, 1, 30 },
+        { "waktu_bangun", &cfg.bangun, 0.1f, 5 },
+        { "tembok", &cfg.tembok, 0, 1 },
+    };
+    FILE* f = fopen(CFG_PATH, "r");
+    if (!f)
+    {
+        f = fopen(CFG_PATH, "w");
+        if (!f) return;
+        fputs("# Pengaturan JoltBump (berlaku di tabrakan berikutnya)\n", f);
+        for (auto& k : keys) fprintf(f, "%s=%.2f\n", k.key, *k.v);
+        fclose(f);
+        return;
+    }
+    char line[128], key[64];
+    float val;
+    while (fgets(line, sizeof(line), f))
+    {
+        if (sscanf(line, " %63[a-z_] = %f", key, &val) != 2) continue;
+        for (auto& k : keys)
+            if (!strcmp(key, k.key) && val == val)
+                *k.v = val < k.lo ? k.lo : val > k.hi ? k.hi : val;
+    }
+    fclose(f);
+}
+
+static bool (*LineOfSight)(const V3&, const V3&, void*, void**, bool, bool, bool, bool, bool, bool, bool, bool);
+
+// Sinar ke dunia game (hanya bangunan dan objek)
+static bool Ray(V3 a, V3 b, V3* hit, V3* normal)
+{
+    alignas(8) unsigned char col[128] = {}; // CColPoint: posisi 0x00, normal 0x10
+    void* ent = nullptr;
+    if (!LineOfSight(a, b, col, &ent, true, false, false, true, false, false, false, false)) return false;
+    if (hit) *hit = *(V3*)col;
+    if (normal) *normal = *(V3*)(col + 0x10);
+    return true;
+}
+
+static float GroundZ(float x, float y, float fromZ, float fallback)
+{
+    V3 hit;
+    return Ray({ x, y, fromZ }, { x, y, fromZ - 8.0f }, &hit, nullptr) ? hit.z : fallback;
+}
+
+static World world;
+static void ScanWorld(V3 c) // c = posisi NPC
+{
+    world.x0 = c.x - GRID_STEP * (GRID - 1) / 2;
+    world.y0 = c.y - GRID_STEP * (GRID - 1) / 2;
+    for (int y = 0; y < GRID; ++y)
+        for (int x = 0; x < GRID; ++x)
+            world.z[y * GRID + x] = GroundZ(world.x0 + x * GRID_STEP, world.y0 + y * GRID_STEP,
+                                            c.z + 0.3f, c.z - 1.0f);
+    world.wallCount = 0;
+    if (cfg.tembok < 0.5f) return;
+    for (int i = 0; i < 16; ++i)
+    {
+        float a = i * 6.2831853f / 16;
+        V3 end = { c.x + cosf(a) * 3.5f, c.y + sinf(a) * 3.5f, c.z - 0.3f };
+        V3 hit, n;
+        if (Ray({ c.x, c.y, c.z - 0.3f }, end, &hit, &n) && fabsf(n.z) < 0.5f)
+            world.walls[world.wallCount++] = { hit, n };
+    }
+}
 
 static void* (*FindPlayerPed)(int);
 static void* (*FindPlayerVehicle)(int, bool);
@@ -40,6 +122,7 @@ static int victimRef;
 static Matrix original;
 static float elapsed, cooldown;
 static int posed;
+static float blend, standZ;
 static V3 lastPlayer;
 static double lastTime;
 
@@ -110,12 +193,17 @@ static void Update()
         if (GetPed(victimRef) != victim || !GetMatrix(victim)) { PhysStop(); victim = nullptr; return; }
 
         PhysStep(p, dt);
+        elapsed += dt;
+        blend = elapsed <= cfg.terbaring ? 0.0f : (elapsed - cfg.terbaring) / cfg.bangun;
+        if (blend > 1.0f) blend = 1.0f;
+
         Matrix* m = GetMatrix(victim);
         V3 root = PhysRoot();
-        m->pos = { root.x, root.y, original.pos.z }; // AI tidak bisa jalan pergi
-        elapsed += dt;
+        if (elapsed <= cfg.terbaring)
+            standZ = GroundZ(root.x, root.y, root.z + 0.5f, standZ - 1.0f) + 1.0f;
+        m->pos = { root.x, root.y, standZ }; // AI tidak bisa jalan pergi
         Apply(victim);
-        if (elapsed >= 4.0f) // berdiri lagi
+        if (blend >= 1.0f) // sudah berdiri
         {
             Log("selesai, pose ditulis %d kali", posed);
             PhysStop();
@@ -150,14 +238,17 @@ static void Update()
         float dist = sqrtf(dx * dx + dy * dy);
         ++count;
         if (dist < nearest) nearest = dist;
-        if (speed < 0.6f || dist > 1.2f || fabsf(n.z - p.z) > 1.0f) continue;
+        if (cfg.aktif < 0.5f || speed < cfg.minSpeed || dist > cfg.jarak || fabsf(n.z - p.z) > 1.0f) continue;
         if (dx * vel.x + dy * vel.y <= 0) continue; // harus bergerak ke arah NPC
 
         Hierarchy* h = HierarchyOf(ped);
         if (!h) { Log("NPC tanpa data tulang"); continue; }
         int ids[64];
         for (int b = 0; b < h->numNodes; ++b) ids[b] = h->nodes[b].id;
-        if (!PhysStart(h->matrices, ids, h->numNodes, n.z - 1.0f, p, vel))
+        LoadConfig();
+        ScanWorld(n);
+        Tune tune = { cfg.kaku, cfg.sendi, cfg.dorong };
+        if (!PhysStart(h->matrices, ids, h->numNodes, world, p, vel, tune))
         {
             Log("ragdoll gagal dibuat, tulang=%d", h->numNodes);
             continue;
@@ -166,6 +257,8 @@ static void Update()
         victim = ped;
         victimRef = ref;
         posed = 0;
+        blend = 0;
+        standZ = n.z;
         original = *GetMatrix(ped);
         elapsed = 0;
         Log("SENGGOL speed=%.2f jarak=%.2f", speed, dist);
@@ -181,7 +274,7 @@ DECL_HOOKv(UpdateRpHAnim, void* entity)
     if (!victim || entity != victim) return;
     Hierarchy* h = HierarchyOf(entity);
     if (!h) return;
-    for (int i = 0; i < h->numNodes; ++i) PhysBone(i, h->matrices[i]);
+    for (int i = 0; i < h->numNodes; ++i) PhysBone(i, h->matrices[i], blend);
     ++posed;
 }
 
@@ -195,7 +288,7 @@ ON_MOD_LOAD()
 {
     logger->SetTag("JoltBump");
     remove(LOG_PATH);
-    Log("JoltBump 0.4 dimuat");
+    Log("JoltBump 0.5 dimuat");
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) { logger->Error("libGTASA.so tidak ditemukan"); return; }
 
@@ -206,17 +299,20 @@ ON_MOD_LOAD()
     SETSYM_TO(UpdateRwFrame, game, "_ZN7CEntity13UpdateRwFrameEv");
     SETSYM_TO(GetHierarchy, game, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump");
     SETSYM_TO(FrameHierarchy, game, "_Z24RpHAnimFrameGetHierarchyP7RwFrame");
+    SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(ppPedPool, game, "_ZN6CPools11ms_pPedPoolE");
 
-    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRwMatrix || !UpdateRwFrame || !ppPedPool || (!GetHierarchy && !FrameHierarchy))
+    if (!FindPlayerPed || !FindPlayerVehicle || !GetPed || !UpdateRwMatrix || !UpdateRwFrame || !ppPedPool || !LineOfSight || (!GetHierarchy && !FrameHierarchy))
     {
         Log("Simbol hilang: %d %d %d %d %d %d", !FindPlayerPed, !FindPlayerVehicle, !GetPed, !UpdateRwMatrix, !UpdateRwFrame, !ppPedPool);
+        Log("LineOfSight hilang: %d", !LineOfSight);
         Log("Hierarchy hilang: %d %d", !GetHierarchy, !FrameHierarchy);
         return;
     }
 
     Log("cara hierarchy: %s", GetHierarchy ? "clump" : "frame");
     PhysInit();
+    LoadConfig();
     HOOKSYM(UpdateRpHAnim, game, "_ZN7CEntity13UpdateRpHAnimEv");
     HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
     Log("JoltBump siap");
